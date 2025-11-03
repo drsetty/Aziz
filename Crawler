@@ -1,0 +1,486 @@
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from webdriver_manager.chrome import ChromeDriverManager
+import pandas as pd
+import time
+import os
+import base64
+import re
+from bs4 import BeautifulSoup
+
+
+def accept_cookies_if_present(driver, timeout=5):
+    """Tenta aceitar o banner de cookies, se existir, para liberar a página."""
+    try:
+        wait = WebDriverWait(driver, timeout)
+        # Procura por botões comuns de consentimento (em inglês e português)
+        possible_xpaths = [
+            "//button[normalize-space()='I accept']",
+            "//button[normalize-space()='I Accept']",
+            "//button[normalize-space()='Accept all']",
+            "//button[contains(translate(., 'ACEITAR', 'aceitar'), 'aceitar')]",
+            "//button[contains(., 'Aceitar')]",
+            "//button[contains(., 'Aceito')]",
+        ]
+        for xp in possible_xpaths:
+            try:
+                btn = wait.until(EC.element_to_be_clickable((By.XPATH, xp)))
+                btn.click()
+                print("Cookie banner aceito.")
+                return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def dump_debug_artifacts(driver, prefix="sofascore"):
+    """Salva HTML e screenshot para inspeção e debug dos seletores."""
+    try:
+        html_path = f"{prefix}.html"
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(driver.page_source)
+        print(f"HTML salvo em: {os.path.abspath(html_path)}")
+    except Exception as e:
+        print("Falha ao salvar HTML:", e)
+
+    try:
+        png_path = f"{prefix}.png"
+        driver.save_screenshot(png_path)
+        print(f"Screenshot salvo em: {os.path.abspath(png_path)}")
+    except Exception as e:
+        print("Falha ao salvar screenshot:", e)
+
+
+def full_page_screenshot(driver, path="sofascore_full.png"):
+    """Captura screenshot de página inteira via CDP (Chrome). Fallback para screenshot normal."""
+    try:
+        # Descobre dimensões totais da página
+        width = driver.execute_script("return Math.max(document.body.scrollWidth, document.documentElement.scrollWidth, document.body.offsetWidth, document.documentElement.offsetWidth, document.documentElement.clientWidth);")
+        height = driver.execute_script("return Math.max(document.body.scrollHeight, document.documentElement.scrollHeight, document.body.offsetHeight, document.documentElement.offsetHeight, document.documentElement.clientHeight);")
+
+        # Ajusta métricas para capturar além do viewport
+        driver.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "mobile": False,
+            "width": int(width),
+            "height": int(height),
+            "deviceScaleFactor": 1,
+        })
+        # Garante que a página está habilitada para screenshot via CDP
+        try:
+            driver.execute_cdp_cmd("Page.enable", {})
+        except Exception:
+            pass
+        result = driver.execute_cdp_cmd("Page.captureScreenshot", {
+            "fromSurface": True,
+            "captureBeyondViewport": True,
+        })
+        if result and result.get("data"):
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(result["data"]))
+            print(f"Screenshot de página inteira salvo em: {os.path.abspath(path)}")
+            return True
+        # Limpa override (best effort)
+        try:
+            driver.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
+        except Exception:
+            pass
+    except Exception as e:
+        print("Falha no full page screenshot (CDP):", e)
+    # Fallback
+    try:
+        driver.save_screenshot(path)
+        print(f"Screenshot salvo (fallback) em: {os.path.abspath(path)}")
+        return True
+    except Exception as e:
+        print("Falha no screenshot de fallback:", e)
+    return False
+
+
+def screenshot_stat_cards(driver, prefix: str = "sofascore_card"):
+    """Tira screenshots dos cards de estatísticas individualmente, garantindo que dados apareçam sem precisar de zoom manual.
+    prefix: prefixo do arquivo para nomear imagens por time.
+    """
+    labels = ["Attacking", "Passes", "Defending", "Other", "Ataque", "Passes", "Defesa", "Outros"]
+    taken = 0
+    for label in labels:
+        try:
+            # localiza o título do card e sobe até o container do card
+            title_el = driver.find_element(By.XPATH, f"//*[self::span or self::h3][contains(@class,'textStyle_display') and normalize-space(.)='{label}']")
+            card = title_el.find_element(By.XPATH, "ancestor::div[contains(@class,'card-component')][1]")
+            driver.execute_script("arguments[0].scrollIntoView({behavior: 'instant', block: 'center'});", card)
+            time.sleep(0.4)
+            safe_label = label.lower().replace(" ", "_")
+            card_path = f"{prefix}_{safe_label}.png"
+            card.screenshot(card_path)
+            print(f"Screenshot do card '{label}' salvo em: {os.path.abspath(card_path)}")
+            taken += 1
+        except Exception:
+            continue
+    if taken == 0:
+        print("Nenhum card de estatísticas encontrado para screenshot.")
+
+
+def wait_for_statistics_tab(driver, timeout=30):
+    """Garante que a aba de estatísticas esteja ativa, clicando se necessário."""
+    wait = WebDriverWait(driver, timeout)
+    try:
+        # 1) Clique por href do fragmento statistics
+        try:
+            link_by_href = wait.until(
+                EC.element_to_be_clickable((By.XPATH, "//a[contains(@href, '#tab:statistics')]"))
+            )
+            driver.execute_script("arguments[0].click();", link_by_href)
+            print("Aba 'Statistics' ativada via href.")
+        except Exception:
+            # 2) Tenta por texto visível (EN/PT)
+            for label in ["Statistics", "Estatísticas"]:
+                try:
+                    tab = wait.until(
+                        EC.element_to_be_clickable(
+                            (By.XPATH, f"//a[normalize-space()='{label}' or normalize-space()='{label.upper()}'] | //button[normalize-space()='{label}']")
+                        )
+                    )
+                    driver.execute_script("arguments[0].click();", tab)
+                    print(f"Aba '{label}' ativada.")
+                    break
+                except Exception:
+                    continue
+    except Exception:
+        # Se não achou a aba, segue em frente: a URL já aponta para statistics
+        pass
+
+    # Aguarda algum bloco de estatísticas ficar presente (título típico dos cards)
+    try:
+        wait.until(
+            EC.presence_of_any_elements_located(
+                (
+                    By.XPATH,
+                    # Heurística: títulos dos cards de estatísticas
+                    "//*[self::span or self::h3][contains(@class,'textStyle_display') and ("
+                    "normalize-space(.)='Attacking' or normalize-space(.)='Passes' or normalize-space(.)='Defending' or normalize-space(.)='Other' or "
+                    "normalize-space(.)='Ataque' or normalize-space(.)='Passes' or normalize-space(.)='Defesa' or normalize-space(.)='Outros')]"
+                )
+            )
+        )
+        return True
+    except Exception:
+        return False
+
+
+def scroll_to_bottom(driver, step=800, pause=0.6, max_scrolls=20):
+    """Rola a página gradualmente para carregar conteúdos preguiçosos (lazyload)."""
+    last_height = driver.execute_script("return document.body.scrollHeight")
+    scrolls = 0
+    while scrolls < max_scrolls:
+        driver.execute_script(f"window.scrollBy(0, {step});")
+        time.sleep(pause)
+        new_height = driver.execute_script("return document.body.scrollHeight")
+        if new_height == last_height:
+            break
+        last_height = new_height
+        scrolls += 1
+
+
+def extract_stats(driver):
+    """Extrai pares (Categoria, Métrica, Valor) dos blocos de estatísticas."""
+    data = []
+
+    # 1) Nova estrutura observada em sofascore_stats.html: cards com títulos
+    #    "Attacking", "Passes", "Defending", "Other" e linhas como
+    #    div.px_lg.py_sm > div.d_flex.ai_center.jc_space-between > span, span
+    categorias_alvo = [
+        "Attacking", "Passes", "Defending", "Other",
+        # possíveis traduções (prevenção)
+        "Ataque", "Passes", "Defesa", "Outros",
+    ]
+
+    try:
+        cards = driver.find_elements(
+            By.XPATH,
+            "//div[contains(@class,'card-component')]" \
+            "//*[self::span or self::h3][contains(@class,'textStyle_display') and (" \
+            + " or ".join([f"normalize-space(.)='{t}'" for t in categorias_alvo]) \
+            + ")]" \
+            "/ancestor::div[contains(@class,'card-component')][1]"
+        )
+    except Exception:
+        cards = []
+
+    if cards:
+        print(f"Cards de estatísticas encontrados: {len(cards)}")
+        for card in cards:
+            # pega o título da categoria dentro do card
+            try:
+                title_el = card.find_element(By.XPATH, ".//*[self::span or self::h3][contains(@class,'textStyle_display')]")
+                title = title_el.text.strip() or "Unknown"
+            except Exception:
+                title = "Unknown"
+
+            # linhas com métrica/valor
+            rows = card.find_elements(
+                By.XPATH,
+                ".//div[contains(@class,'px_lg') and contains(@class,'py_sm')]/div[contains(@class,'d_flex') and contains(@class,'jc_space-between')]"
+            )
+            for row in rows:
+                try:
+                    spans = row.find_elements(By.XPATH, ".//span")
+                    if len(spans) >= 2:
+                        metric = spans[0].text.strip()
+                        value = spans[1].text.strip()
+                        if metric and value:
+                            data.append([title, metric, value])
+                except Exception:
+                    continue
+
+    # 2) Fallback para estrutura antiga (mantido por compatibilidade)
+    if not data:
+        # Primeiro tenta seletores originais (podem ter mudado com o tempo)
+        tables = driver.find_elements(By.CSS_SELECTOR, "div.css-1h6mnd2")
+        if not tables:
+            # Fallback mais genérico: qualquer container com h2
+            tables = driver.find_elements(By.XPATH, "//section[.//h2] | //div[.//h2]")
+
+        print(f"Blocos de estatísticas (fallback) detectados: {len(tables)}")
+
+        for table in tables:
+            try:
+                title = table.find_element(By.TAG_NAME, "h2").text.strip()
+            except Exception:
+                title = "Unknown"
+
+            # Tenta linhas no seletor original
+            rows = table.find_elements(By.CSS_SELECTOR, "div.css-1n6r3no")
+            if not rows:
+                # Fallback: linhas com dois filhos (métrica/valor) em div/span
+                rows = table.find_elements(
+                    By.XPATH,
+                    "./descendant::div[count(.//div|.//span) >= 2] | ./descendant::li[count(.//div|.//span) >= 2]",
+                )
+
+            for row in rows:
+                metric = None
+                value = None
+                # Tenta extrair como no seletor original
+                try:
+                    metric = row.find_element(By.CSS_SELECTOR, "div:nth-child(1), span:nth-child(1)").text.strip()
+                    value = row.find_element(By.CSS_SELECTOR, "div:nth-child(2), span:nth-child(2)").text.strip()
+                except Exception:
+                    # Fallback: pega os dois primeiros textos não vazios
+                    try:
+                        parts = [el.text.strip() for el in row.find_elements(By.XPATH, ".//div|.//span")]
+                        parts = [p for p in parts if p]
+                        if len(parts) >= 2:
+                            metric, value = parts[0], parts[1]
+                    except Exception:
+                        pass
+
+                if metric and value:
+                    data.append([title, metric, value])
+
+    return data
+
+
+def offline_extract_from_html(html_path: str):
+    """
+    Fallback offline: parseia o arquivo HTML salvo (sofascore_stats.html)
+    e tenta extrair as métricas dos cards para garantir a geração do Excel.
+    """
+    try:
+        if not os.path.exists(html_path):
+            print(f"Arquivo para fallback não encontrado: {html_path}")
+            return []
+        with open(html_path, "r", encoding="utf-8", errors="ignore") as f:
+            html = f.read()
+        soup = BeautifulSoup(html, "html.parser")
+
+        titles = [
+            "Attacking", "Passes", "Defending", "Other",
+            "Ataque", "Passes", "Defesa", "Outros",
+        ]
+
+        results = []
+
+        # Encontra nós de título de card
+        title_nodes = []
+        for t in titles:
+            for node in soup.find_all(string=lambda s: isinstance(s, str) and s.strip() == t):
+                el = node.parent
+                if el and el not in title_nodes:
+                    title_nodes.append(el)
+
+        if not title_nodes:
+            print("Fallback: nenhum título de card encontrado no HTML salvo.")
+            return []
+
+        # Para cada título, percorre irmãos seguintes até o próximo título e coleta linhas
+        for tnode in title_nodes:
+            category = tnode.get_text(strip=True)
+            cursor = tnode
+            while True:
+                cursor = cursor.find_next_sibling()
+                if cursor is None:
+                    break
+                # Se chegamos em outro título, encerramos este bloco
+                text = cursor.get_text(strip=True)
+                if text in titles:
+                    break
+
+                # Linhas de estatística têm classes px_lg py_sm e um filho com jc_space-between
+                try:
+                    row_divs = cursor.find_all(
+                        lambda tag: tag.name == "div" and tag.get("class") and ("px_lg" in tag.get("class") and "py_sm" in tag.get("class"))
+                    )
+                except Exception:
+                    row_divs = []
+
+                for row in row_divs:
+                    inner = row.find(
+                        lambda tag: tag.name == "div" and tag.get("class") and "jc_space-between" in tag.get("class")
+                    )
+                    if not inner:
+                        continue
+                    spans = inner.find_all("span")
+                    if len(spans) >= 2:
+                        metric = spans[0].get_text(strip=True)
+                        value = spans[1].get_text(strip=True)
+                        if metric and value:
+                            results.append([category, metric, value])
+
+        print(f"Fallback offline extraiu {len(results)} linhas do HTML salvo.")
+        return results
+    except Exception as e:
+        print(f"Erro no fallback offline: {e}")
+        return []
+
+
+def sanitize_sheet_name(name: str, used: set) -> str:
+    # Remove caracteres inválidos e limita a 31 chars (limite do Excel)
+    clean = re.sub(r"[\\/*?\[\]]", " ", name)
+    clean = clean.strip()
+    if not clean:
+        clean = "Sheet"
+    clean = clean[:31]
+    base = clean
+    suffix = 1
+    while clean in used:
+        extra = f"_{suffix}"
+        clean = (base[: (31 - len(extra))] + extra) if len(base) + len(extra) > 31 else base + extra
+        suffix += 1
+    used.add(clean)
+    return clean
+
+
+def slugify(text: str) -> str:
+    text = text.lower().strip()
+    text = re.sub(r"\s+", "_", text)
+    text = re.sub(r"[^a-z0-9_\-]", "", text)
+    return text or "time"
+
+
+def process_team(driver, team_name: str, url: str):
+    print(f"\n=== Processando {team_name} ===")
+    driver.get(url)
+    time.sleep(0.5)
+
+    # Aumenta viewport para facilitar renderização e screenshots sem zoom manual
+    try:
+        driver.set_window_size(1400, 3000)
+    except Exception:
+        pass
+
+    slug = slugify(team_name)
+
+    # Snapshot inicial
+    dump_debug_artifacts(driver, prefix=f"{slug}_pre")
+    accept_cookies_if_present(driver)
+
+    wait_for_statistics_tab(driver, timeout=40)
+    time.sleep(1.5)
+    scroll_to_bottom(driver, step=900, pause=0.7, max_scrolls=25)
+
+    # Artefatos por time
+    dump_debug_artifacts(driver, prefix=f"{slug}_stats")
+    full_page_screenshot(driver, path=f"{slug}_stats_full.png")
+    screenshot_stat_cards(driver, prefix=f"{slug}_card")
+
+    print("Extraindo dados...")
+    data = extract_stats(driver)
+    if not data:
+        print("Nenhum dado via Selenium; tentando fallback offline do HTML salvo...")
+        data = offline_extract_from_html(f"{slug}_stats.html")
+
+    if data:
+        df = pd.DataFrame(data, columns=["Categoria", "Métrica", "Valor"])
+        print(f"{team_name}: {len(df)} linhas extraídas.")
+        return df
+    else:
+        print(f"{team_name}: nenhum dado encontrado (online e offline).")
+        return pd.DataFrame(columns=["Categoria", "Métrica", "Valor"])
+
+
+def main():
+    teams = [
+        ("Flamengo", "https://www.sofascore.com/team/football/flamengo/5981#tab:statistics"),
+        ("Cruzeiro", "https://www.sofascore.com/team/football/cruzeiro/1954#tab:statistics"),
+        ("Mirassol", "https://www.sofascore.com/team/football/mirassol/21982#tab:statistics"),
+        ("Bahia", "https://www.sofascore.com/team/football/bahia/1955#tab:statistics"),
+        ("Botafogo", "https://www.sofascore.com/team/football/botafogo/1958#tab:statistics"),
+        ("Fluminense", "https://www.sofascore.com/team/football/fluminense/1961#tab:statistics"),
+        ("São Paulo", "https://www.sofascore.com/team/football/sao-paulo/1981#tab:statistics"),
+        ("Vasco da Gama", "https://www.sofascore.com/team/football/vasco-da-gama/1974#tab:statistics"),
+        ("Corinthians", "https://www.sofascore.com/team/football/corinthians/1957#tab:statistics"),
+        ("Grêmio", "https://www.sofascore.com/team/football/gremio/5926#tab:statistics"),
+        ("Ceará", "https://www.sofascore.com/team/football/ceara/2001#tab:statistics"),
+        ("Atlético Mineiro", "https://www.sofascore.com/team/football/atletico-mineiro/1977#tab:statistics"),
+        ("Red Bull Bragantino", "https://www.sofascore.com/team/football/red-bull-bragantino/1999#tab:statistics"),
+        ("Internacional", "https://www.sofascore.com/team/football/internacional/1966#tab:statistics"),
+        ("Santos", "https://www.sofascore.com/team/football/santos/1968#tab:statistics"),
+        ("Vitória", "https://www.sofascore.com/team/football/vitoria/1962#tab:statistics"),
+        ("Fortaleza", "https://www.sofascore.com/team/football/fortaleza/2020#tab:statistics"),
+        ("Juventude", "https://www.sofascore.com/team/football/juventude/1980#tab:statistics"),
+        ("Sport Recife", "https://www.sofascore.com/team/football/sport-recife/1959#tab:statistics"),
+    ]
+
+    print("Iniciando navegador...")
+    options = webdriver.ChromeOptions()
+    options.add_argument("--start-maximized")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument(
+        "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36"
+    )
+
+    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    try:
+        all_data = {}
+        for name, url in teams:
+            df = process_team(driver, name, url)
+            all_data[name] = df
+
+        # Gera uma única planilha com abas por time
+        out_path = os.path.abspath("times_stats.xlsx")
+        used = set()
+        with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
+            for name, df in all_data.items():
+                sheet = sanitize_sheet_name(name, used)
+                # Evita planilhas vazias sem linhas
+                (df if not df.empty else pd.DataFrame([{"Categoria":"","Métrica":"","Valor":""}])).to_excel(
+                    writer, sheet_name=sheet, index=False
+                )
+        print(f"\n✅ Planilha única gerada com abas por time: {out_path}")
+    except Exception as e:
+        print("Erro durante a execução do crawler:", e)
+        try:
+            dump_debug_artifacts(driver, prefix="sofascore_error")
+        except Exception:
+            pass
+    finally:
+        driver.quit()
+
+
+if __name__ == "__main__":
+    main()
